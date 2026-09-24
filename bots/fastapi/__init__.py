@@ -205,15 +205,11 @@ class FastAPIConnection(Transport):
 class FastAPI(BaseBot, metaclass=BaseBotSingletonMeta):
     platform = "Web"
     transport_class = FastAPIConnection
-    _calls: defaultdict[str, AsyncResult] = None
+    _calls: defaultdict[str, AsyncResult] = defaultdict(AsyncResult)
 
     @staticmethod
     def _get_transport_kwargs(config):
         return {"config": config}
-
-    def __init__(self, *args, **kwargs):
-        FastAPI._calls = defaultdict(AsyncResult)
-        super().__init__(*args, **kwargs)
 
     @classmethod
     async def post(cls, key, data=None, lang=None):
@@ -223,11 +219,12 @@ class FastAPI(BaseBot, metaclass=BaseBotSingletonMeta):
     @classmethod
     async def get(cls, key, data=None, lang=None, timeout=64800):
         """上报事件并等待结果"""
-        await cls.post(key, data, lang)
+        result = cls._calls[key]
         try:
-            return await wait_for(cls._calls[key], timeout)
+            await cls.post(key, data, lang)
+            return await wait_for(result, timeout)
         finally:
-            del cls._calls[key]
+            cls._calls.pop(key, None)
 
     async def set_result(self, _, key, data):
         """API: 设置结果"""

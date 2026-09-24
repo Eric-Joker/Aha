@@ -1,6 +1,6 @@
 from asyncio import create_task
-from collections import defaultdict, deque
-from collections.abc import Callable, Container, Hashable, Sequence
+from collections import deque
+from collections.abc import Callable, Hashable, Sequence
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
@@ -46,7 +46,7 @@ _logger = getLogger("AHA (Dispatcher)")
 
 
 # region 回调容器
-@dataclass(slots=True)
+@dataclass(slots=True, eq=False)
 class ExprAttach:
     aha_module: str
     threadable: bool
@@ -71,20 +71,20 @@ class ExprPoolNode[Key: Hashable | Expr]:
         self.next: ExprPoolNode[Key] | None = None
 
 
-class ExprPool[Key: Hashable | Expr](Container[tuple[Key, Callable, ExprAttach | None]]):
+class ExprPool[Key: Hashable | Expr, Value]:
     __slots__ = ("_head", "_tail", "token_map", "_key_nodes")
 
     def __init__(self):
         self._head: ExprPoolNode[Key] | None = None
         self._tail: ExprPoolNode[Key] | None = None
         self.token_map: IndexedDict[int, ExprPoolNode[Key]] = IndexedDict()
-        self._key_nodes: defaultdict[Key, set[ExprPoolNode[Key]]] = defaultdict(set)
+        self._key_nodes: dict[int, tuple[Key, set[ExprPoolNode[Key]]]] = {}
 
     def __len__(self):
         return len(self.token_map)
 
     def __contains__(self, key: Key):
-        return key in self._key_nodes
+        return id(key) in self._key_nodes
 
     def __iter__(self):
         current = self._tail  # 从尾部开始倒序遍历
@@ -92,7 +92,7 @@ class ExprPool[Key: Hashable | Expr](Container[tuple[Key, Callable, ExprAttach |
             yield current.key, current.value, current.token, current.attach
             current = current.prev
 
-    def add(self, key: Key, value: Callable, attach: ExprAttach = None):
+    def add(self, key: Key, value: Value, attach: ExprAttach = None):
         node = ExprPoolNode(key, value, token := (self.token_map.key_at(-1) + 1) if self.token_map else 0, attach)
 
         # 添加到链表尾部
@@ -104,7 +104,7 @@ class ExprPool[Key: Hashable | Expr](Container[tuple[Key, Callable, ExprAttach |
             self._tail = node
 
         self.token_map[token] = node
-        self._key_nodes[key].add(node)
+        self._key_nodes.setdefault(id(key), (key, set()))[1].add(node)
         return token
 
     def remove(self, token):
@@ -122,15 +122,15 @@ class ExprPool[Key: Hashable | Expr](Container[tuple[Key, Callable, ExprAttach |
             self._tail = node.prev
 
         # 从容器中移除
-        (nodes := self._key_nodes[node.key]).discard(node)
+        (nodes := self._key_nodes[idx := id(node.key)][1]).discard(node)
         if not nodes:
-            del self._key_nodes[node.key]
+            del self._key_nodes[idx]
 
     def remove_key(self, key: Key):
-        if key not in self._key_nodes:
+        if not (entry := self._key_nodes.pop(id(key), None)):
             return
 
-        for node in self._key_nodes.pop(key):
+        for node in entry[1]:
             # 从链中移除
             if node.prev:
                 node.prev.next = node.next
@@ -145,12 +145,12 @@ class ExprPool[Key: Hashable | Expr](Container[tuple[Key, Callable, ExprAttach |
 
     def clear(self):
         """移除所有没有exp属性的key"""
-        for key in [key for key in self._key_nodes if not getattr(key, "_exp", None)]:
+        for key in [v[0] for v in self._key_nodes.values() if not getattr(v[0], "_exp", None)]:
             self.remove_key(key)
 
 
 # endregion
-@dataclass
+@dataclass(eq=False)
 class CallbackMeta:
     args: frozenset
     pool: ExprPool
@@ -159,9 +159,6 @@ class CallbackMeta:
     token: int
     cond_attach: ExprAttach
     help: list | None
-
-    def __hash__(self):
-        return object.__hash__(self)
 
 
 current_module = ContextVar("aha_module")
@@ -235,7 +232,7 @@ def _register_message(func, conditions, params: dict[str, Any | dict]):
     added = None
     if register_help := params["register_help"]:
         help_expr = conditions.modify(
-            PM.command == None, PM.limit == None, PM.message == None, PM.message_chain == None, PM.prefix == None
+            PM.command == None, PM.limitEnabled == None, PM.message == None, PM.message_chain == None, PM.prefix == None
         )
         added = []
         for k, v in register_help.items():

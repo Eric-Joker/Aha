@@ -1,27 +1,25 @@
-from itertools import chain
 import operator
 import re
 from abc import abstractmethod
-from collections import defaultdict
 from collections.abc import Callable, Container, Hashable, Iterable, KeysView, MutableSequence, Sequence, ValuesView
 from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import partial, reduce
+from itertools import chain
 from logging import getLogger
 from pprint import pprint
 from time import localtime, strftime, time
 from types import CoroutineType, GenericAlias, UnionType
 from typing import TYPE_CHECKING, Any, Hashable, NoReturn, TypedDict, Unpack, _Final, _UnionGenericAlias
 
+from aiologic import Lock
 from aiologic.meta import copies
 from cachetools import Cache
 from pydantic import TypeAdapter
 from pydantic_core._pydantic_core import ValidationError
-from sqlalchemy import Column, Float, Integer, String, insert, update
 from tenacity import _unset
 
-from core.database import db_sessionmaker, dbBase
 from core.i18n import LocalizedString
 from models.api import (
     BaseEvent,
@@ -41,14 +39,15 @@ from models.core import EventCategory, Group, User
 from models.exc import AhaExprFieldDuplicate
 from models.msg import At, MessageChain, MsgSeg, Text
 from utils.aio import async_all, async_any, async_run_func
-from utils.container import find_first_instance, is_prefix, is_suffix
 from utils.aha import AHA_MODULE_PATTERN, caller_aha_module
+from utils.container import find_first_instance, is_prefix, is_suffix
+from utils.misc import SlotTable
 from utils.string import halfwidth
 
 from .cache import LRUCache, async_cached
 from .config import Option, cfg
 from .i18n import _
-from .identity import group2aha_id, user2aha_id
+from .identity import _generate_aha_id, group2aha_id, user2aha_id
 
 # from models.exc import AhaExprTypeError
 
@@ -139,17 +138,8 @@ class Expr[Result]:
     def __init__(self):
         self._exp = None
 
-    def __hash__(self):
-        return hash(
-            ((self.__class__, self._exp) if self._exp else (self.__class__,))
-            + tuple(
-                v if isinstance(v, Hashable) else object.__hash__(v)
-                for cls in self.__class__.__mro__
-                if (slots := getattr(cls, "__slots__", None))
-                for slot in ((slots,) if isinstance(slots, str) else slots)
-                if not slot.startswith("_") and (v := getattr(self, slot, _unset)) is not _unset
-            )
-        )
+    def __bool__(self):
+        raise TypeError(_("expr.bool_context.400") % self.__class__.__name__)
 
     def modify(self, *overrides: BinaryExpr):
         """递归修改表达式中的指定字段，第二个操作数为 `None` 时删除该字段的表达式"""
@@ -410,16 +400,13 @@ class FieldClause[Result](Expr[Result]):
             for types, operand in field.operand_types.items():
                 if isinstance(types, Iterable):
                     for type_ in types:
-                        _registed_operand_types[type_] = partial(operand, self)
+                        _registered_operand_types[type_] = partial(operand, self)
                 else:
-                    _registed_operand_types[types] = partial(operand, self)
+                    _registered_operand_types[types] = partial(operand, self)
 
     @copies(_get_field_value)
     def evaluate(self, event) -> CoroutineType[Any, Any, Result]:
         return _get_field_value(self, event)
-
-    def __hash__(self):
-        return hash(FieldClause) + hash(self.name)
 
     def __repr__(self):
         if self._exp:
@@ -427,14 +414,14 @@ class FieldClause[Result](Expr[Result]):
         return f"Field.{self.name}(PRI={self.priority})"
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, eq=False)
 class Field:
     """字段描述符
 
     Attributes:
         extractor: 从 `BaseEvent` 中获取值的方法。
         default: 生成默认表达式。若并列表达式中没有该字段 `build_cond` 会自动添加默认表达式。
-        default_condition: 决定是否添加默认表达式的条件。接收两个位置参数：表达式中已使用的字段集合与构建后的原始表达式列表。返回为 `False` 时不会添加默认表达式。
+        default_condition: 决定是否添加默认表达式的条件。接收两个位置参数：表达式中已使用的字段列表与构建后的原始表达式列表。返回为 `False` 时不会添加默认表达式。
         priority: 在多元表达式评估的优先级，0表示保持原顺序，越大越优先，越小越靠后。
         binary_semantics: `build_cond` 会由此将二元表达式类型转成其他二元表达式类型。第二个参数是二元表达式另一端的值。
         rhs_converter: `build_cond` 会由此转换二元表达式另一端的值，若声明了 `binary_semantics`，第二个参数传递的是转换后的二元表达式类型。
@@ -448,7 +435,7 @@ class Field:
 
     extractor: Callable[[BaseEvent], Any] = None
     default: Callable[[FieldClause], Expr | Any] = None
-    default_condition: Callable[[set[FieldClause], list[Expr]], bool] = None
+    default_condition: Callable[[list[FieldClause], list[Expr]], bool] = None
     priority: int = 0
     binary_semantics: Callable[[type[BinaryExpr], Any], type[BinaryExpr]] = None
     rhs_converter: Callable[[Any, type[BinaryExpr], EventCategory], Any] = None
@@ -462,7 +449,7 @@ class Field:
     clause: FieldClause = field(default=None, init=False, repr=False)
 
 
-_registed_operand_types: dict[type, partial] = {}
+_registered_operand_types: dict[type, partial] = {}
 fields: dict[str, Field] = {}  # Aha 原生字段
 module_fields: dict[str, Field] = {}  # 模块自定义字段
 
@@ -525,15 +512,19 @@ class BinaryExpr[Left, Right, Result](Expr[Result], metaclass=BinaryExprMeta):
         self.right = right
         self.negate = _negate
         if isinstance(self.left, FieldClause):
-            self.priority = self.left.priority
             self._cache_config: CacheConfig = self.left.field.cache
             if self._cache_config:
                 self._cached_evaluate = async_cached(
                     self._cache_config.cache, ignore=self._cache_config.ignore_cache, func=self._evaluate_wrapper
                 )
         else:
-            self.priority = 0
             self._cache_config = None
+        if (pri := getattr(self.left, "priority", None)) is not None:
+            self.priority = pri
+        elif (pri := getattr(self.right, "priority", None)) is not None:
+            self.priority = pri
+        else:
+            self.priority = 0
         super().__init__()
 
     def __repr__(self):
@@ -544,8 +535,8 @@ class BinaryExpr[Left, Right, Result](Expr[Result], metaclass=BinaryExprMeta):
     async def evaluate(self, event) -> Result:
         if DEBUG:
             if (debug := _current_debug.get()) is None:
-                _current_debug.set(debug := defaultdict(dict))
-            debug = debug[self]
+                _current_debug.set(debug := {})
+            debug = debug.setdefault(id(self), (self, {}))[1]
 
         # 覆盖
         if (
@@ -587,7 +578,7 @@ class BinaryExpr[Left, Right, Result](Expr[Result], metaclass=BinaryExprMeta):
             return True, {}
 
         if DEBUG:
-            (debug := _current_debug.get()[self])["left"] = left_val
+            (debug := _current_debug.get()[id(self)][1])["left"] = left_val
             debug["right"] = right_val
 
         return await self._evaluate_logic(left_val, right_val), (
@@ -605,16 +596,16 @@ class BoolExpr(Expr[bool]):
     __slots__ = ("clauses", "priority")
 
     def __init__(self, *clauses):
-        prcessed = []
+        processed = []
         for c in clauses:
             if isinstance(c, self.__class__):
-                prcessed.extend(c.clauses)
+                processed.extend(c.clauses)
             else:
-                prcessed.append(c if isinstance(c, Expr) else RawCondition(c))
+                processed.append(c if isinstance(c, Expr) else RawCondition(c))
 
-        positives = sorted((x for x in prcessed if x.priority > 0), key=lambda x: x.priority, reverse=True)
-        zeros = [x for x in prcessed if x.priority == 0]
-        negatives = sorted((x for x in prcessed if x.priority < 0), key=lambda x: x.priority, reverse=True)
+        positives = sorted((x for x in processed if x.priority > 0), key=lambda x: x.priority, reverse=True)
+        zeros = [x for x in processed if x.priority == 0]
+        negatives = sorted((x for x in processed if x.priority < 0), key=lambda x: x.priority, reverse=True)
         self.clauses: list[Expr | BinaryExpr] = positives + zeros + negatives
         self.priority = 0
         super().__init__()
@@ -1082,49 +1073,32 @@ def _convert_to_validate(operator, right):
 # region 限速
 cfg.register("limit", 3, _("expr.fields.limit.cfg_comment"), module="aha")
 
-
-def _ldcp2(fields: set[FieldClause]):
-    narrow_fields = {PM.msg, PM.msg_chain, PM.command, PM.type_, PM.sub_type}
-    return any(f in narrow_fields for f in fields)
+_RATE_LIMIT_WINDOW = 60  # 秒
+_RATE_LIMIT_BYTES = 1 << 20  # 槽表内存上限
 
 
-class MsgLimit(dbBase):
-    __tablename__ = "message_limit"
-    platform = Column(String, primary_key=True)
-    user_id = Column(String, primary_key=True)
-    count = Column(Integer, default=1)
-    last_time = Column(Float)
+def _ldcp2(fields):
+    narrow = (PM.msg, PM.msg_chain, PM.command, PM.type_, PM.sub_type)
+    return any(f is n for f in fields for n in narrow)
+
+
+_rate_limit = None
 
 
 async def _check_rate_limit(event: BaseEvent):
     """被限速 => False，正常状态 => True"""
-    if not cfg.get("limit", module="aha") or not hasattr(event, "user_id") or await _is_admin(event):
+    global _rate_limit
+    limit = cfg.get("limit", module="aha")
+    if limit is None or limit <= 0 or not hasattr(event, "user_id") or await _is_admin(event):
         return True
-    current_time = time()
-    async with db_sessionmaker() as session:
-        result = await session.execute(
-            update(MsgLimit)
-            .where(
-                MsgLimit.platform == event.platform, MsgLimit.user_id == event.user_id, MsgLimit.last_time <= current_time - 60
-            )
-            .values(count=1, last_time=current_time)
-            .returning(MsgLimit.count)
-        )
-        if result.scalar_one_or_none() is not None:
-            await session.commit()
-            return True
 
-        updated_count = await session.scalar(
-            insert(MsgLimit)
-            .values(platform=event.platform, user_id=event.user_id, count=1, last_time=current_time)
-            .on_conflict_do_update(
-                index_elements=(MsgLimit.platform, MsgLimit.user_id),
-                set_={MsgLimit.count: MsgLimit.count + 1},
-            )
-            .returning(MsgLimit.count)
-        )
-        await session.commit()
-        return updated_count <= cfg.get("limit", module="aha")
+    if _rate_limit is None:
+        _rate_limit = (SlotTable.from_budget(_RATE_LIMIT_BYTES), Lock())
+    table, lock = _rate_limit
+
+    hashed = _generate_aha_id(event.platform, event.user_id)
+    async with lock:
+        return table.acquire(hashed, limit, _RATE_LIMIT_WINDOW)
 
 
 # endregion
@@ -1147,7 +1121,7 @@ def get_msg_str_without_prefix(msg: MessageChain):
 def remove_msg_seq_prefix(msg: MessageChain):
     from .dispatcher import cugp, current_event, current_module
 
-    if (prefix := cfg.global_msg_prefix if cugp.get() else cfg.get_msg_prefix(current_module.get())) is None:
+    if (prefix := cfg.msg_prefix if cugp.get() else cfg.get_msg_prefix(current_module.get())) is None:
         return msg
     # 缓存
     if (cache := (event := current_event.get()).message is msg) and (moded := cprmc.get()) is not None:
@@ -1190,7 +1164,7 @@ def _has_msg_prefix(event: Message):
     from .dispatcher import cugp, current_module
 
     if event.message:
-        if (prefix := cfg.global_msg_prefix if cugp.get() else cfg.get_msg_prefix(current_module.get())) is None:
+        if (prefix := cfg.msg_prefix if cugp.get() else cfg.get_msg_prefix(current_module.get())) is None:
             return True
         i, text = find_first_instance(event.message, Text)
         if (at := find_first_instance(event.message, At, end_index=i)[1]) and at.user_id == event.self_id:
@@ -1251,7 +1225,11 @@ def _wrap_conditions(conditions, event_type: EventCategory):
             return Or(*[converted for c in expr.clauses if (converted := recursion(c)) is not None])
 
         elif isinstance(expr, Not):
-            return None if (converted := recursion(expr.clause)) is None else Not(converted)
+            if (converted := recursion(expr.clause)) is None:
+                return None
+            if converted.__class__ is Not:
+                return converted.clause
+            return Not(converted)
 
         elif isinstance(expr, BinaryExpr):
             expr.left, expr.right = _adjust_binary_field(expr.left, expr.right)
@@ -1271,7 +1249,7 @@ def _wrap_conditions(conditions, event_type: EventCategory):
             return expr
 
         elif is_first_level or isinstance(expr, RawCondition) and (expr := expr.value) is not None:
-            for t, f in _registed_operand_types.items():
+            for t, f in _registered_operand_types.items():
                 if isinstance(expr, t):
                     return recursion(f(expr))
 
@@ -1282,7 +1260,7 @@ def _wrap_conditions(conditions, event_type: EventCategory):
     processed = []
     root_strings = []
     for cond in conditions:
-        if isinstance(cond, str):
+        if isinstance(cond, (str, re.Pattern)):
             if not has_chat_pattern and event_type is EventCategory.CHAT:
                 processed.append(recursion(cond, True))
                 has_chat_pattern = True
@@ -1299,15 +1277,15 @@ def _wrap_conditions(conditions, event_type: EventCategory):
             processed.append(recursion(Equal(PM.sub_type, root_strings[1])))
 
     # 去重校验
-    seen_fields = set()
+    seen_fields = []
     final_conditions = []
     for expr in processed:
         if expr is None:
             continue
         if isinstance(expr, Equal) and expr.left.__class__ is FieldClause:
-            if expr.left in seen_fields:
+            if any(expr.left is f for f in seen_fields):
                 continue
-            seen_fields.add(expr.left)
+            seen_fields.append(expr.left)
         final_conditions.append(expr)
 
     return final_conditions
@@ -1354,7 +1332,7 @@ if TYPE_CHECKING:
         msg: BaseEvent
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, eq=False)
 class CacheConfig:
     """二元表达式评估结果缓存配置，用于字段属性
 
@@ -1473,7 +1451,7 @@ class PM(metaclass=PatternMatcherMeta):
     admin: FieldClause[bool] = Field(_is_admin, priority=-50)
     super: FieldClause[bool] = Field(_is_super, priority=50)
     validated: FieldClause[bool] = Field(default=lambda v: v == True, _requires_extractor=True, priority=-10)
-    limit: FieldClause[bool] = Field(
+    limitEnabled: FieldClause[bool] = Field(
         _check_rate_limit,
         lambda v: v == True,
         lambda used_field, _: cfg.get("limit", module="aha") and not _ldcp2(used_field),
@@ -1503,7 +1481,7 @@ Pprefix: FieldClause[bool] = PM.prefix
 Padmin: FieldClause[bool] = PM.admin
 Psuper: FieldClause[bool] = PM.super
 Pvalidated: FieldClause[bool] = PM.validated
-Plimit: FieldClause[bool] = PM.limit
+Plimit: FieldClause[bool] = PM.limitEnabled
 
 
 def field_exists(expr: Expr | Any, field: FieldClause | Iterable[FieldClause]) -> bool:
@@ -1556,8 +1534,10 @@ def _modify_recursive(expr, left, right):
 def modify_expr(expr: Expr, *overrides: BinaryExpr):
     """递归修改表达式中的字段，第二个操作数为 `None` 时删除该字段的表达式"""
     for override in overrides:
-        if new_expr := _modify_recursive(expr, *_adjust_binary_field(override.left, override.right))[0]:
-            new_expr._exp, new_expr._debug = expr._exp, expr._debug
+        if (new_expr := _modify_recursive(expr, *_adjust_binary_field(override.left, override.right))[0]) is not None:
+            new_expr._exp = expr._exp
+            if DEBUG:
+                new_expr._debug = expr._debug
         expr = new_expr
     return expr
 
@@ -1567,14 +1547,14 @@ def build_cond(
 ) -> Expr:
     """构建条件"""
     conditions = _wrap_conditions(conditions, event_type)
-    used_field = {item for cond in conditions for item in _collect_used_fields(cond)}
+    used_field = [field for cond in conditions for field in _collect_used_fields(cond)]
     default_clauses = [
         default_value
         for field in chain(fields.values(), module_fields.values())
         if field.default is not None
         and not (field.skip_default_on_meta and event_type is EventCategory.META)
         and (not field._requires_extractor or field.extractor)
-        and field.clause not in used_field
+        and not any(f is field.clause for f in used_field)
         and (not field.default_condition or field.default_condition(used_field, conditions))
         and (default_value := field.default(field.clause)) is not None
     ]
@@ -1592,7 +1572,7 @@ def build_cond(
 
 
 # region 重定向 extractor
-extractor_registrations: defaultdict[FieldClause, dict[str, Callable]] = defaultdict(dict)
+_extractor_registrations: dict[int, tuple[FieldClause, dict[str, Callable]]] = {}
 
 
 def register_extractor(field: FieldClause):
@@ -1601,7 +1581,8 @@ def register_extractor(field: FieldClause):
     if field.field._requires_extractor:
 
         def decorator(func):
-            if (module := AHA_MODULE_PATTERN.match(func.__module__)[1]) in (extractors := extractor_registrations[field]):
+            extractors = _extractor_registrations.setdefault(id(field), (field, {}))[1]
+            if (module := AHA_MODULE_PATTERN.match(func.__module__)[1]) in extractors:
                 _logger.warning(_("expr.register_extractor.duplicate") % {"field": field.name, "module": module})
                 return func
             extractors[module] = func
@@ -1614,7 +1595,7 @@ def register_extractor(field: FieldClause):
 
 def redirect_extractors():
     """重定向所有字段的 extractor"""
-    for field, extractors in extractor_registrations.items():
+    for field, extractors in _extractor_registrations.values():
         field.field.extractor = extractors[cfg.register(field.name, module="expr_extractors")]
         for key in extractors:
             if (value := cfg._data.get(f"modules.{key}")) and field.name in value:
@@ -1626,31 +1607,33 @@ def unregister_module_fields():
     for field in module_fields.values():
         for types in field.operand_types or {}:
             for type_ in types if isinstance(types, Iterable) else (types,):
-                if (reg := _registed_operand_types.get(type_)) is not None and reg.args and reg.args[0] is field.clause:
-                    del _registed_operand_types[type_]
+                if (reg := _registered_operand_types.get(type_)) is not None and reg.args and reg.args[0] is field.clause:
+                    del _registered_operand_types[type_]
         field.clause = None
     module_fields.clear()
     custom_default_expr.clear()
+
+    _extractor_registrations.clear()
 
 
 # endregion
 async def evaluate(event, expr: Expr | BoolExpr, token=None, pool: ExprPool = None) -> bool | None:
     """评估表达式入口"""
     if expr._exp and pool and expr._exp <= time():
-        pool.remove_key(expr)
+        pool.remove(token)
         return None
     try:
         result = await expr.evaluate(event)
         if DEBUG:
             if expr._debug:
-                pprint(dict(_current_debug.get()))
+                pprint({repr(e): d for e, d in _current_debug.get().values()})
             _current_debug.set(None)
         if result:
             if pool:
                 if token and token not in pool.token_map:
                     result = None
                 if expr._exp:
-                    pool.remove_key(expr)
+                    pool.remove(token)
             return result
     except Exception:
         if DEBUG:

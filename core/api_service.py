@@ -33,7 +33,7 @@ from utils.unit import parse_size
 
 from . import status
 from .bot_register import get_bot_class
-from .cache import Cache, CronMemLRUCache, FIFOCache, hashkey
+from .cache import Cache, CronMemLRUCache, FIFOCache, TTLCache, hashkey
 from .config import cfg
 from .dispatcher import process_external, process_message, process_meta, process_notice, process_request
 from .i18n import _
@@ -108,8 +108,8 @@ class Deduplicator:
         from .cache import MemTTLCache
         from .config import cfg
 
-        cache_cfg = cfg.event_cache
-        self.cache: Cache[int, Deduplicator.Bucket] = MemTTLCache(parse_size(cache_cfg["size"]), cache_cfg["ttl"])
+        cache_cfg = cfg.get("event", module="cache")
+        self.cache: Cache[int, Deduplicator.Bucket] = TTLCache(cache_cfg["size"], cache_cfg["ttl"])
         self._lock = Lock()
         super().__init__()
 
@@ -129,7 +129,7 @@ class Deduplicator:
 
 # region instance manager
 def _get_bot_id(bot_class, config):
-    (hasher := xxh3_64(dumps_to_bytes(config))).update(bot_class)
+    (hasher := xxh3_64(dumps_to_bytes(config))).update(bot_class.encode())
     return int.from_bytes(hasher.digest(), signed=True)
 
 
@@ -184,7 +184,6 @@ async def start_bot(bot_cfg: dict, bot_id: int = None, block_event=False):
                             bot_id,
                             event_child,
                             config,
-                            cfg.base64_buffer,
                             cfg.lang,
                             log_config,
                         ),
@@ -326,11 +325,11 @@ async def event_route(bot_id, event_type, payload):
                     bot.server_ok.clear()
             elif payload.status and not payload.status.online:
                 bot.server_ok.clear()
-            create_task(process_meta(payload), eager_start=True)
+            create_task(process_meta(payload))
         case EventCategory.CHAT:
             if await deduplicators[payload.platform].is_duplicate(payload):
                 return
-            create_task(process_message(payload), eager_start=True)
+            create_task(process_message(payload))
         case EventCategory.NOTICE:
             # 会话列表维护
             if cfg.cache_conv:
@@ -346,7 +345,7 @@ async def event_route(bot_id, event_type, payload):
 
             if await deduplicators[payload.platform].is_duplicate(payload):
                 return
-            create_task(process_notice(payload), eager_start=True)
+            create_task(process_notice(payload))
         case EventCategory.REQUEST:
             # 会话列表维护
             if cfg.cache_conv:
@@ -357,9 +356,9 @@ async def event_route(bot_id, event_type, payload):
 
             if await deduplicators[payload.platform].is_duplicate(payload):
                 return
-            create_task(process_request(payload), eager_start=True)
+            create_task(process_request(payload))
         case EventCategory.EXTERNAL:
-            create_task(process_external(payload), eager_start=True)
+            create_task(process_external(payload))
         case EventCategory.RESPONSE:
             call_id, result = payload
             if future := bot.calls.get(call_id):

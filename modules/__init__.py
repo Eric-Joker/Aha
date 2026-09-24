@@ -19,8 +19,12 @@ async def disable_modules(*mods: str):
     for root in __path__:
         root = Path(root)
         for mod in mods:
-            tasks.append((root / mod).rename(root / f"DISABLED{mod}"))
-            tasks.append((root / f"{mod}.py").rename(root / f"DISABLED{mod}.py"))
+            tasks.extend(
+                (
+                    (root / mod).rename(root / f"DISABLED{mod}"),
+                    (root / f"{mod}.py").rename(root / f"DISABLED{mod}.py"),
+                )
+            )
     with suppress(OSError):
         await gather(*tasks)
 
@@ -30,8 +34,12 @@ async def enable_modules(*mods: str):
     for root in __path__:
         root = Path(root)
         for mod in mods:
-            tasks.append((root / f"DISABLED{mod}").rename(root / mod))
-            tasks.append((root / f"DISABLED{mod}.py").rename(root / f"{mod}.py"))
+            tasks.extend(
+                (
+                    (root / f"DISABLED{mod}").rename(root / mod),
+                    (root / f"DISABLED{mod}.py").rename(root / f"{mod}.py"),
+                )
+            )
     with suppress(OSError):
         await gather(*tasks)
 
@@ -82,7 +90,7 @@ async def init_load_mod(exclude: set = None):
 async def reload_modules(disable: set[str] = None):
     from core.cache import clear_all_cache
     from core.config import cfg
-    from core.expr import extractor_registrations, redirect_extractors, unregister_module_fields
+    from core.expr import redirect_extractors, unregister_module_fields
     from core.i18n import _, load_locales
     from core.dispatcher import clear_handlers, process_clean, process_start
     from services.apscheduler import sched
@@ -93,7 +101,6 @@ async def reload_modules(disable: set[str] = None):
     await process_clean()
     await sched.reset_temp_sched()
     await clean_data_store()
-    extractor_registrations.clear()
     unregister_module_fields()
     clear_all_cache()
     await cfg.reload_and_save()

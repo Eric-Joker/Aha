@@ -3,9 +3,8 @@ import pickle
 import re
 import shlex
 import sys
-from asyncio import create_task
+from array import array
 from base64 import b64encode
-from collections import deque
 from collections.abc import AsyncIterable, AsyncIterator, MutableSequence, MutableSet
 from contextlib import suppress
 from decimal import ROUND_HALF_UP, Decimal
@@ -13,11 +12,10 @@ from functools import wraps
 from gc import collect
 from logging import Logger
 from multiprocessing import current_process
-from time import monotonic
+from time import time
 from weakref import WeakValueDictionary
 
 from aiofiles import open
-from aiologic import Queue
 from ssrjson import JSONEncodeError
 from ssrjson import dumps_to_bytes as json_dumps
 
@@ -204,125 +202,12 @@ async def stream_async_json(obj):
 
 
 # endregion
-class AsyncBase64Encoder:
-    __slots__ = (
-        "_file",
-        "_has_prefix",
-        "_queue",
-        "_max_chunk_size",
-        "_running",
-        "_gen_times",
-        "_req_intervals",
-        "_last_request_time",
-        "_ewma_alpha",
-        "_CAing",
-        "_adjust_chunk_size",
-        "_chunk_size",
-        "_producer_task",
-    )
-
-    MSS = 1536
-    DEFAULT_CHUNK = 65535
-
-    def __init__(self, file: str, buffer=None, has_prefix=True):
-        self._file = file
-        self._has_prefix = has_prefix
-        self._queue = Queue(maxsize=1)
-        self._max_chunk_size = (buffer - 2) // 13 * 3 if buffer and buffer > 0 else None
-        self._running = True
-
-        # 用于调整chunk大小的状态变量
-        self._gen_times = deque(maxlen=3)
-        self._req_intervals = deque(maxlen=5)
-        self._last_request_time = None
-        self._ewma_alpha = 2 / (5 + 1)
-        self._CAing = False
-
-        # 预先计算的状态
-        if self._max_chunk_size is not None:
-            self._adjust_chunk_size = self._adjust_chunk_size_bounded
-            self._chunk_size = min(self.DEFAULT_CHUNK, self._max_chunk_size)
-        else:
-            self._adjust_chunk_size = self._adjust_chunk_size_unbounded
-            self._chunk_size = self.DEFAULT_CHUNK
-
-        self._producer_task = create_task(self._producer())
-
-    async def _producer(self):
-        """读取文件、编码和调整chunk大小"""
-        try:
-            async with open(self._file, "rb") as f:
-                if self._has_prefix:
-                    await self._queue.async_put(b"base64://")
-
-                while self._running:
-                    start_time = monotonic()
-                    if not (data := await f.read(self._chunk_size)):
-                        break
-                    gen_time = monotonic() - start_time
-                    await self._queue.async_put(b64encode(data))
-
-                    self._gen_times.append(gen_time)
-                    if len(self._req_intervals) == 5:
-                        self._adjust_chunk_size()
-        finally:
-            self._running = False
-            await self._queue.async_put(None)  # 发送结束信号
-
-    def _adjust_chunk_size_bounded(self):
-        """有最大限制的chunk大小调整"""
-        ewma_interval = self._req_intervals[0]
-        for interval in list(self._req_intervals)[1:]:
-            ewma_interval = self._ewma_alpha * interval + (1 - self._ewma_alpha) * ewma_interval
-        ewma_interval = max(ewma_interval, 1e-6)
-
-        if (r_i := sum(self._gen_times) / len(self._gen_times) / ewma_interval) >= 1.2:
-            self._chunk_size = max(3, min(self._max_chunk_size, int(self._chunk_size / r_i) // 3 * 3))
-            self._CAing = True
-        elif r_i <= 0.8:
-            self._chunk_size = max(
-                3,
-                min(
-                    self._max_chunk_size,
-                    (self._chunk_size + int(self.MSS * (1 + r_i)) if self._CAing else self._chunk_size * 2) // 3 * 3,
-                ),
-            )
-
-    def _adjust_chunk_size_unbounded(self):
-        """无最大限制的chunk大小调整"""
-        ewma_interval = self._req_intervals[0]
-        for interval in list(self._req_intervals)[1:]:
-            ewma_interval = self._ewma_alpha * interval + (1 - self._ewma_alpha) * ewma_interval
-        ewma_interval = max(ewma_interval, 1e-6)
-
-        if (r_i := sum(self._gen_times) / len(self._gen_times) / ewma_interval) >= 1.2:
-            self._chunk_size = max(3, int(self._chunk_size / r_i) // 3 * 3)
-            self._CAing = True
-        elif r_i <= 0.8:
-            self._chunk_size = max(
-                3, (self._chunk_size + int(self.MSS * (1 + r_i)) if self._CAing else self._chunk_size * 2) // 3 * 3
-            )
-
-    def __aiter__(self) -> AsyncIterator[bytes]:
-        return self
-
-    async def __anext__(self) -> bytes:
-        current_time = monotonic()
-
-        # 更新请求间隔EWMA
-        if self._last_request_time is not None:
-            self._req_intervals.append(current_time - self._last_request_time)
-        self._last_request_time = current_time
-
-        # 获取数据
-        if (data := await self._queue.async_get()) is None:
-            self.close()
-            raise StopAsyncIteration
-        return data
-
-    def close(self):
-        self._running = False
-        self._producer_task.cancel()
+async def stream_base64(file) -> AsyncIterator[bytes]:
+    """流式产出 base64:// 文本。"""
+    async with open(file, "rb") as f:
+        yield b"base64://"
+        while data := await f.read(1_048_575):
+            yield b64encode(data)
 
 
 def slots_extend(slots, *items):
@@ -415,4 +300,67 @@ if os.name == "nt":
         return await _original_create_subprocess_shell(cmd, *args, **kwargs)
 
     asyncio.subprocess.create_subprocess_shell = asyncio.create_subprocess_shell = create_subprocess_shell
+
+
+# endregion
+# region rate limiter
+WAY = 8  # 每组槽数
+_SLOT_BYTES = 20  # 'q' 8 + 'I' 4 + 'd' 8
+_U64 = 0xFFFFFFFFFFFFFFFF
+
+
+class SlotTable:
+    __slots__ = ("_hash", "_count", "_start", "_mask")
+
+    def __init__(self, sets: int):
+        cap = sets * WAY
+        self._hash = array("q", [0]) * cap
+        self._count = array("I", [0]) * cap
+        self._start = array("d", [float("-inf")]) * cap  # 空槽恒小于任何 deadline
+        self._mask = sets - 1
+
+    @classmethod
+    def from_budget(cls, budget: int):
+        return cls(1 << (max(1, budget // (_SLOT_BYTES * WAY)).bit_length() - 1))
+
+    @property
+    def capacity(self):
+        return len(self._hash)
+
+    def acquire(self, hashed: int, limit: int, window: float) -> bool:
+        """登记一次请求，返回是否放行。"""
+        now = time()
+        h, c, s = self._hash, self._count, self._start
+        deadline = now - window
+
+        # 自己的槽
+        for i in range(base := ((hashed & _U64) >> 32 & self._mask) * WAY, end := base + WAY):
+            if h[i] == hashed:
+                if s[i] > deadline:
+                    if c[i] >= limit:
+                        return False
+                    c[i] += 1
+                else:
+                    c[i] = 1
+                    s[i] = now
+                return True
+
+        # 空槽或过期槽
+        for i in range(base, end):
+            if s[i] <= deadline:
+                h[i] = hashed
+                c[i] = 1
+                s[i] = now
+                return True
+
+        target = base
+        for i in range(target + 1, end):
+            if c[i] < c[target]:
+                target = i
+        if c[target] >= limit:
+            return False
+        c[target] += 1
+        return True
+
+
 # endregion

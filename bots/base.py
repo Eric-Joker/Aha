@@ -40,9 +40,8 @@ RetryConfigKey = Literal[
 ]
 
 
-def api_process(bot_class: type[BaseBot], bot_id, pipe, config, base64_buffer, lang, log):
+def api_process(bot_class: type[BaseBot], bot_id, pipe, config, lang, log):
     setup_logging(log)
-    core.status.base64_buffer = base64_buffer
     core.status.def_lang = lang
 
     signal.signal(signal.SIGINT, signal.SIG_IGN)

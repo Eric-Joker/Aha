@@ -8,6 +8,8 @@ logs/
 config.*.yml
 *.db*
 *.pem
+.pytest_cache/
+/_*/
 
 *modules/*
 !*modules/__init__.py

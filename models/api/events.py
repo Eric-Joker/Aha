@@ -66,13 +66,13 @@ class BaseEvent(BaseModel):
     def _recursion_hash(self, obj, hasher: xxh3_64):
         if isinstance(obj, dict):
             for k, v in obj.items():
-                hasher.update(k)
+                hasher.update(k.encode())
                 self._recursion_hash(v, hasher)
         elif isinstance(obj, list):
             for i in obj:
                 self._recursion_hash(i, hasher)
         else:
-            hasher.update(str(obj))
+            hasher.update(str(obj).encode())
 
 
 class EventType(str, PureNameEnum):
@@ -213,12 +213,12 @@ class Message[T: MsgSeg](BaseEvent):
 
     def __hash__(self):
         hasher = xxh3_64()
-        hasher.update(self.event_type.value)
-        hasher.update(self.sub_type.value)
-        hasher.update(self.user_id)
-        hasher.update(self.group_id or "None")
-        hasher.update(str(self.time))
-        hasher.update(self.message_str)
+        hasher.update(self.event_type.value.encode())
+        hasher.update(self.sub_type.value.encode())
+        hasher.update(self.user_id.encode())
+        hasher.update((self.group_id or "None").encode())
+        hasher.update(str(self.time).encode())
+        hasher.update(self.message_str.encode())
         self._recursion_hash(self.extra, hasher)
         return hasher.intdigest()
 
@@ -287,15 +287,15 @@ class Notice(BaseEvent):
 
     def __hash__(self):
         hasher = xxh3_64()
-        hasher.update(self.event_type.value if isinstance(self.event_type, NoticeEventType) else self.event_type)
-        hasher.update(self.sub_type.value if isinstance(self.sub_type, NoticeSubType) else self.sub_type or "None")
-        hasher.update(self.user_id or "None")
-        hasher.update(self.group_id or "None")
-        hasher.update(str(self.time))
-        hasher.update(self.operator_id or "None")
-        hasher.update(str(self.duration))
-        hasher.update(self.message_id or "None")
-        hasher.update(self.target_id or "None")
+        hasher.update((self.event_type.value if isinstance(self.event_type, NoticeEventType) else self.event_type).encode())
+        hasher.update((self.sub_type.value if isinstance(self.sub_type, NoticeSubType) else self.sub_type or "None").encode())
+        hasher.update((self.user_id or "None").encode())
+        hasher.update((self.group_id or "None").encode())
+        hasher.update(str(self.time).encode())
+        hasher.update((self.operator_id or "None").encode())
+        hasher.update(str(self.duration).encode())
+        hasher.update((self.message_id or "None").encode())
+        hasher.update((self.target_id or "None").encode())
         self._recursion_hash(self.extra, hasher)
         return hasher.intdigest()
 
@@ -330,9 +330,9 @@ class Request(BaseEvent):
 
     def __hash__(self):
         hasher = xxh3_64()
-        hasher.update(self.event_type.value)
-        hasher.update(self.sub_type.value if self.sub_type else "None")
-        hasher.update(self.flag or "None")
+        hasher.update(self.event_type.value.encode())
+        hasher.update((self.sub_type.value if self.sub_type else "None").encode())
+        hasher.update((self.flag or "None").encode())
         self._recursion_hash(self.extra, hasher)
         return hasher.intdigest()
 
@@ -401,6 +401,13 @@ class External(BaseEvent):
         from core.api_service import call_api
 
         return call_api("set_result", self.key, msg, bot=self.bot_id)
+
+    def __hash__(self):
+        hasher = xxh3_64()
+        hasher.update(self.key.encode())
+        hasher.update((self.lang or "None").encode())
+        self._recursion_hash(self.data, hasher)
+        return hasher.intdigest()
 
 
 # endregion

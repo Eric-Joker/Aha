@@ -76,7 +76,7 @@ python3 aha.py
 
 #### 面向平台用户/群组的黑白名单
 
-[配置文件](#配置与运行)的 `aha` 键下有 `default_group_list`、`default_user_list` 键值，表示全局默认的平台用户/群组黑白名单。
+[配置文件](#配置与运行)的 `aha` 键下有 `group_list`、`user_list` 键值，表示全局默认的平台用户/群组黑白名单。
 
 Aha 支持在[配置文件](#配置与运行)中为每个模块建立单独的黑白名单：
 
@@ -278,7 +278,7 @@ class Example(BaseBot):
 
 ##### async rm_schedule_by_meta(meta: dict)
 
-[删除长效计划任务](./模块开发/内置轮子与最佳实践/计划任务.md#schedrm_schedules_by_meta--schedrm_persist_schedules_by_meta)。
+[删除长效计划任务](./模块开发/内置轮子与最佳实践/计划任务.md#schedrm_pending_schedules_by_meta--schedrm_persist_pending_schedules_by_meta)。
 
 #### bots.apis.Base*API
 
@@ -919,7 +919,7 @@ async def _(event: Message):
 
 ```yaml
 aha:
-  global_msg_prefix: "/"  # 或 "~"、"#" 等
+  msg_prefix: "/"  # 或 "~"、"#" 等
 ```
 
 现在，用户必须发送 `/签到` 才会触发签到，而`签到`将无法触发。
@@ -1444,7 +1444,7 @@ Aha 原生字段：
 | `PM.admin` | bool | 触发者是否为群管理员。 | -50 |
 | `PM.super` | bool | 触发者是否为超级用户。 | 50 |
 | `PM.validated` | bool | 触发者是否通过验证（需模块[注册提取器](#注册-pmvalidated-提取器)）。 | -10 |
-| `PM.limit` | bool | Aha 内置的以平台用户为单位的限速特性。提取值为限速触发者的状态，为 True 代表状态正常未限制。若总匹配条件较为宽泛应显式声明 `Plimit == False` | -999 |
+| `PM.limitEnabled` | bool | Aha 内置的以平台用户为单位的限速特性。若总匹配条件较为宽泛应显式声明 `Plimit == False` | -999 |
 
 #### 个别字段的特殊逻辑
 
@@ -1452,7 +1452,7 @@ Aha 原生字段：
   - 为其进行正则表达式相关运算时会将 Match 对象作为 `match_` 关键字参数**传递给回调函数**。
   - 除此之外还有[本地化特性](./本地化.md)的相关逻辑。
 
-- **`PM.limit`**：其提取器是计数、验证一体的。当 `PM.limit == False` 时会直接跳过提取器逻辑并将该二元表达式评估结果设为 True。
+- **`PM.limitEnabled`**：其提取器是计数、验证一体的，且额外使用了覆盖提取值的特性：当 `PM.limitEnabled == False` 时会直接跳过提取器逻辑并将该二元表达式评估结果设为 True。
 
 - **`PM.command`**：将消息以空格分割作命令。
   - 基本用法：进行 `==`、`StartsWith` 和 `IsOnly` 相关的运算时，第二操作数可指定为期望的参数列表，列表元素可以是：
@@ -1542,7 +1542,7 @@ Aha 原生字段：
 - **用户黑白名单**：类似地，`PM.user` 会根据模块配置添加默认黑白名单。
 - **私聊允许**：若配置项 `aha.private`为 `false` 则有 `PM.isprivate == False`。
 - **已验证用户**：当存在为 `PM.validated` 字段[注册提取器](#注册-pmvalidated-提取器)的模块时，则有 `PM.validated == True`。
-- **面向单用户的全局限速**：若配置项 `aha.limit` 不为 `0`，且表达式中未使用 `msg`、`msg_chain`、`command`、`type_`、`sub_type` 任一字段，则有 `PM.limit == True`。
+- **面向单用户的全局限速**：若配置项 `aha.limit` 不为 `0`，且表达式中未使用 `msg`、`msg_chain`、`command`、`type_`、`sub_type` 任一字段，则有 `PM.limitEnabled == True`。
 
 > 对于通过 `on_meta` 注册的回调，**不会**添加上述 Aha 原生字段的默认表达式。
 
@@ -1620,7 +1620,7 @@ async def _(event: Message[Image]): ...
 | `PM.admin` | `Padmin` |
 | `PM.super` | `Psuper` |
 | `PM.validated` | `Pvalidated` |
-| `PM.limit` | `Plimit` |
+| `PM.limitEnabled` | `Plimit` |
 
 这些别名可以直接从 `core.expr` 导入使用。
 
@@ -1764,6 +1764,8 @@ KEY2: tuple = cfg.register("key2", (1,), "key2 的注释")
 
 若配置项已存在于配置文件该方法返回其值，否则返回默认值。
 
+配置项的注册与读取默认以模块自身为作用域，即使键名与通用模块（即 `aha`）中的键相同。读取配置项时**会先读取模块自己的配置项**，模块不存在该键时回退到 `aha` 模块的键值，最后是[表达式字段提取器](./事件匹配表达式.md#注册-pmvalidated-的提取器)的字段。
+
 Aha 启动时加载完所有模块后，若发现具有新的配置项则会终止进程并提示用户修改配置。
 
 该系统具备类型验证与转换能力，会依据注册时提供的键、默认值记录两者的类型，获取配置时将自动转换为与之相同的类型。会递归容器进行转换，若注册时提供的容器长度为 1，则会将对应的所有对象转换为相同类型。
@@ -1824,9 +1826,7 @@ modules.example:
 **键独有限制**：
 - 类型只可为 `str`、`int`、`float`、`datetime.date`、`NoneType`、`Sequence`、`anyio.Path` 或它们的子类。
 - `Sequence` 会被视为 `tuple`。
-- 因为读取配置项时**会先从 `aha` 读取**，其次是[表达式字段提取器](./事件匹配表达式.md#注册-pmvalidated-的提取器)的字段，最后才轮到模块自己的配置项，所以存在一些冲突的键名：
-  - 因会作用于全局，不应该使用的键名：`base64_buffer`、`bot_prefs`、`cache_conv`、`database`、`debug`、`default_group_list`、`default_group_list_mode`、`default_user_list`、`default_user_list_mode`、`execution_mode`、`global_msg_prefix`、`lang`、`limit`、`memory_level`、`playwright`、`point_feat`、`private`、`super` 、`validated`
-  - 会作用于模块自身，但具有特殊意义的键名：`group_list`、`group_list_mode`、`msg_prefix`、`user_list`、`user_list_mode`
+- 这些键名拥有框架赋予的特殊意义：`group_list`、`group_list_mode`、`msg_prefix`、`user_list`、`user_list_mode`
 
 **值独有限制**：
 - 类型只可为 `str`、`int`、`float`、`datetime.date`、`NoneType`、`Sequence`、`Mapping`、`Set`、`anyio.Path`、[`Option`](#coreconfigoption)、[`IndexedBotUser`](#coreconfigindexedbotuser--coreconfigindexedbotgroup)、 [`IndexedBotGroup`](#coreconfigindexedbotuser--coreconfigindexedbotgroup) 、它们的子类或 dataclass、[attrs](https://github.com/python-attrs/attrs)、[Pydantic Model](https://docs.pydantic.dev/latest/concepts/models/)。
@@ -1851,7 +1851,7 @@ modules.example:
 
 #### `cfg.get_msg_prefix()`
 
-获取 `msg_prefix` 配置项的值，如果不存在则返回 `aha` 配置项的 `global_msg_prefix` 配置项的值。
+获取模块的 `msg_prefix` 配置项的值，如果模块不存在该键则返回 `aha` 模块的 `msg_prefix` 配置项的值。
 
 若只有单个特殊字符则返回半角。
 
@@ -1972,7 +1972,7 @@ async def _(event: Message):
 1. **匹配条件是否正确？** 检查字符串匹配是否大小写正确（比如 `on_message(Pmsg == "hello")` 是区分大小写的）。
 2. **消息是否带前缀？** 如果使用了 `Pprefix == True`，确认消息包含[配置中的前缀](./内置轮子与最佳实践/消息前缀.md)或 @机器人。
 3. **是否被黑白名单过滤？** 检查[配置文件中的群组/用户黑白名单](../安装与使用.md#面向平台用户群组的黑白名单)。
-4. **是否被限速？** 如果启用了全局限速（配置文件中 `aha.limit`），超频的消息会被 `PM.limit` [默认表达式](./事件匹配表达式.md#默认表达式)过滤。
+4. **是否被限速？** 如果启用了全局限速（配置文件中 `aha.limit`），超频的消息会被 `PM.limitEnabled` [默认表达式](./事件匹配表达式.md#默认表达式)过滤。
 5. **回调函数是否为异步？** 所有回调必须是 `async def`。
 6. **进行调试** [参见](#如何调试模块？)
 
@@ -3427,7 +3427,7 @@ async def _():
 | 键/索引 | 类型 | 说明 |
 | --- | --- | --- |
 | key | str | 功能名称，也就是可触发回调的消息内容。 |
-| value[0] | [Expr](../../事件匹配表达式.md#基本概念) | 功能注册时的[事件匹配表达式](../../事件匹配表达式.md)，但剔除了 `PM.command`、`PM.message`、`PM.message_chain`、`PM.limit` 和 `PM.prefix` 字段。可用于验证该项目是否对用户有效。 |
+| value[0] | [Expr](../../事件匹配表达式.md#基本概念) | 功能注册时的[事件匹配表达式](../../事件匹配表达式.md)，但剔除了 `PM.command`、`PM.message`、`PM.message_chain`、`PM.limitEnabled` 和 `PM.prefix` 字段。可用于验证该项目是否对用户有效。 |
 | value[1] | str \| None | 功能简介。 |
 
 > 同名功能被多个模块注册时，后注册者将覆盖先注册者。
@@ -3598,9 +3598,9 @@ async def _():
 | --- | --- | --- | --- |
 | id | str | ✅️ | 调度 ID。 |
 
-#### `sched.rm_schedules_by_meta` / `sched.rm_persist_schedules_by_meta`
+#### `sched.rm_pending_schedules_by_meta` / `sched.rm_persist_pending_schedules_by_meta`
 
-移除所有匹配给定元数据的调度，并返回移除的数量。
+移除所有匹配给定元数据且不可再被触发的调度，并返回移除的数量。
 
 **参数**：
 
@@ -3738,7 +3738,7 @@ async def _():
 | 函数 | 返回值 |
 | ---- | ------ |
 | `services.point.get_point` | 当前点数 Decimal |
-| `services.point.adjust_point` | 调整后点数 Decimal |
+| `services.point.adjust_point` | 调整后点数 Decimal；若调整后未满足 `minimum` 关键字参数指定的下限则为 `None` |
 
 ### 示例
 
@@ -3748,10 +3748,13 @@ from core.dispatcher import on_message
 from models.api import Message
 from services.point import Point, adjust_point
 
-@on_message("adjust 1")
+@on_message(Pmsg == "购买")
 async def _(event: Message):
-    point = await adjust_point(1)  # 处于事件上下文中，自动视为事件触发用户。
-    await event.reply(f"当前点数：{point}")
+    # 处于事件上下文中，自动将作用对象设为事件触发用户。
+    if (point := await adjust_point(-10)) is None:  # minimum 默认为 0
+        await event.reply("余额不足")
+    else:
+        await event.reply(f"购买成功，当前点数：{point}")
 
 @on_message(Pmsg == "adjust 2")
 async def _(event: Message):
@@ -4017,7 +4020,7 @@ async def _(event: Message):
 
 ### 规则
 
-前缀内容由配置中的 `aha.global_msg_prefix` 设置，可以通过 `msg_prefix` 键为每个模块单独设置，允许值为**任意字符串**或 null。
+前缀内容由配置中的 `aha.msg_prefix` 设置，可以通过 `msg_prefix` 键为每个模块单独设置，允许值为**任意字符串**或 null。
 
 默认将 [`@event.self_id`](../../数据结构/事件对象.md#baseevent)（也就是@机器人）也视为前缀。
 
@@ -4031,7 +4034,7 @@ async def _(event: Message):
 
 ```yaml
 aha:
-  global_msg_prefix: "~"  # 此时前缀可以为 "~"、"～"、@bot
+  msg_prefix: "~"  # 此时前缀可以为 "~"、"～"、@bot
 
 modules.example:
   msg_prefix: ""  # 此时对于 example 模块来说，前缀仅可为@bot

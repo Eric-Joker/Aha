@@ -136,7 +136,8 @@ class CacheFileSession:
             is_tmp = False
         else:
             if isinstance(content, (bytes, str)):
-                self.filename = xxh3_128_hexdigest(content) + self.fileext if self.fileext else xxh3_128_hexdigest(content)
+                digest = xxh3_128_hexdigest(content.encode() if isinstance(content, str) else content)
+                self.filename = digest + self.fileext if self.fileext else digest
                 is_tmp = False
             else:
                 self.filename, is_tmp = f"tmp_{token_hex(16)}", True

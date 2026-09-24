@@ -2,13 +2,11 @@ import os
 from asyncio import wait_for
 from collections import defaultdict
 from collections.abc import Iterable
-from multiprocessing import current_process
 from re import compile
 from typing import TYPE_CHECKING, Any
 
 from anyio import Path
 
-import core.status
 from bots.apis import BaseAPI
 from core.transports import WebSocketClient
 from models.exc import APIException, APITimeoutError, UnknownMessageTypeError
@@ -35,7 +33,7 @@ from models.msg import (
 )
 from utils.aha import parse_aha_code
 from utils.aio import AsyncResult
-from utils.misc import AsyncBase64Encoder, stream_async_json
+from utils.misc import stream_async_json, stream_base64
 
 # from websockets import State
 
@@ -58,8 +56,8 @@ class Utils(BaseAPI):
 
     async def _call_api(self, echo, action, params=None, timeout=300) -> Any:
         call = self._calls[echo]
-        await self.transport.invoke(stream_async_json({"action": action, "params": params or {}, "echo": echo}))
         try:
+            await self.transport.invoke(stream_async_json({"action": action, "params": params or {}, "echo": echo}))
             data: dict = await wait_for(call, timeout)
             if (retcode := data["retcode"]) == 0:
                 return data.get("data")
@@ -205,17 +203,7 @@ class Utils(BaseAPI):
         if local_srv:
             return str(await path.resolve())
 
-        if not await path.exists():
-            return str(path)
-
-        if current_process().name == "MainProcess":
-            from core.config import cfg
-
-            buffer = cfg.base64_buffer
-        elif (buffer := core.status.base64_buffer) is None:
-            raise RuntimeError("无法获取配置项，请勿在子进程调用该方法。")
-
-        return AsyncBase64Encoder(i, buffer)
+        return str(path) if not await path.exists() else stream_base64(i)
 
     async def serialize_msg_seg(self, item: MsgSeg):
         """不处理 Forward"""

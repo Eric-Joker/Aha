@@ -35,6 +35,8 @@ from utils.aha import parse_aha_code
 from utils.aio import AsyncResult
 from utils.misc import stream_async_json, stream_base64
 
+lazy from core.config import cfg
+
 # from websockets import State
 
 if TYPE_CHECKING:
@@ -203,7 +205,7 @@ class Utils(BaseAPI):
         if local_srv:
             return str(await path.resolve())
 
-        return str(path) if not await path.exists() else stream_base64(i)
+        return stream_base64(i) if await path.exists() else str(path)
 
     async def serialize_msg_seg(self, item: MsgSeg):
         """不处理 Forward"""

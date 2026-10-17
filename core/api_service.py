@@ -105,9 +105,6 @@ class Deduplicator:
             return bool(self._counts)
 
     def __init__(self):
-        from .cache import MemTTLCache
-        from .config import cfg
-
         cache_cfg = cfg.get("event", module="cache")
         self.cache: Cache[int, Deduplicator.Bucket] = TTLCache(cache_cfg["size"], cache_cfg["ttl"])
         self._lock = Lock()

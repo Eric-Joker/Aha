@@ -1,3 +1,4 @@
+import ast
 import importlib
 import os
 import sys
@@ -12,6 +13,23 @@ SYSTEM_MODULES = {"reload", "cache_manager", "id_mapper"}
 persist_blacklist = set()
 persist_whitelist = set()
 _logger = getLogger("AHA")
+
+
+def _load_priority(path: str):
+    try:
+        with open(path, "rb") as f:
+            body = ast.parse(f.read()).body
+        return int(
+            ast.literal_eval(
+                next(
+                    n.value
+                    for n in body
+                    if isinstance(n, ast.Assign) and any(getattr(t, "id", "") == "__aha_priority__" for t in n.targets)
+                )
+            )
+        )
+    except OSError, SyntaxError, ValueError, TypeError, StopIteration:
+        return 0
 
 
 async def disable_modules(*mods: str):
@@ -72,13 +90,16 @@ async def init_load_mod(exclude: set = None):
             continue
 
         _checked_paths.add(module_path)
-        modules[(f"{__name__}.{module_name}")] = module_name
+        modules[f"{__name__}.{module_name}"] = (
+            module_name,
+            _load_priority(os.path.join(module_path, "__init__.py") if is_pkg else module_path),
+        )
 
     await load_locales(*modules)
 
     _logger.info(_("module.import"))
     loaded = 0
-    for mod, shorter in modules.items():
+    for mod, (shorter, __) in sorted(modules.items(), key=lambda kv: (-kv[1][1], kv[0])):
         try:
             globals()[mod] = importlib.import_module(mod)
             loaded += 1
@@ -139,7 +160,8 @@ async def reload_modules(disable: set[str] = None):
 
     await load_locales(*root_module_names)
 
-    modules.sort(key=lambda m: m.__name__.count("."), reverse=True)  # 按模块层级深度降序排序（确保先加载子模块）
+    # 先子模块后父包，同级按加载优先级降序
+    modules.sort(key=lambda m: (-m.__name__.count("."), -_load_priority(m.__file__), m.__name__))
     _logger.info(_("module.reload"))
     for module in modules:
         try:
